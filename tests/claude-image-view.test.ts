@@ -109,16 +109,24 @@ test('a pasted image shows without another keystroke and clears when the draft d
 test('a tile with no preview is neither re-read nor redrawn on every poll', async ($, on) => {
   const clock = mock.clock(on)
   const dir = '/tmp/claude-501/-work/sess-2/images'
-  const draft = 'see [Image #1] [Image #2]'
+  let draft = 'see [Image #1] [Image #2] [Image #3]'
   let reads = 0
   let writes = 0
+  let conversions = 0
   on('session.start', () => ({ cwd: '/work' }))
   on('prompt.read', () => ({ value: { text: draft, cursor: draft.length } }))
   on('env.get', ($, e) => ({ value: GHOSTTY[e.name] }))
-  on('process.run', () => ran('501\n'))
+  on('process.run', (_, e) => {
+    if (e.argv[0] === 'id') return ran('501\n')
+    conversions++
+    return { value: { ...ran('').value, exitCode: 1 } }
+  })
   on('session.id', () => ({ value: 'sess-2' }))
-  on('fs.list', () => ({ value: [{ name: '-work', kind: 'dir', size: 0, mtimeMs: 0, isLink: false }] }))
-  // #1 is a JPEG under a .png name; #2 was never cached.
+  // 第一张是扩展名错误的 JPEG，第二张转换失败，第三张缺失。
+  const entry = { size: 0, mtimeMs: 0, isLink: false }
+  on('fs.list', (_, e) => ({
+    value: e.path === dir ? [{ name: '2.webp', kind: 'file', ...entry }] : [{ name: '-work', kind: 'dir', ...entry }],
+  }))
   on('fs.exists', ($, e) => ({ value: e.path === dir || e.path === `${dir}/1.png` }))
   on('fs.read', (_, e) => {
     reads++
@@ -136,7 +144,15 @@ test('a tile with no preview is neither re-read nor redrawn on every poll', asyn
   await clock.advance(200)
 
   expect(reads).toBe(1)
+  expect(conversions).toBe(1)
   expect(writes).toBe(1)
+
+  draft = '[Image #3]'
+  await clock.advance(200)
+  draft = '[Image #1] [Image #2]'
+  await clock.advance(200)
+  expect(reads).toBe(2)
+  expect(conversions).toBe(2)
 })
 
 test('tiles that don\'t fit become a +N label, and a band too short for one draws nothing', async ($, on) => {
@@ -348,6 +364,103 @@ for (const [name, env, drawn, notDrawn] of [
     await ui.unmount()
   })
 }
+
+test('仅保留草稿仍引用的预览，清空草稿或切换会话后重新读取', async ($, on) => {
+  const clock = mock.clock(on)
+  let session = 'first'
+  let draft = '[Image #1] [Image #2]'
+  const reads: string[] = []
+  let clearDuringRead = false
+  on('session.start', () => ({ cwd: '/work' }))
+  on('session.end', (_, e) => ({ sessionId: e.sessionId }))
+  on('session.id', () => ({ value: session }))
+  on('prompt.read', () => ({ value: { text: draft, cursor: draft.length } }))
+  on('env.get', () => ({ value: undefined }))
+  on('process.run', () => ran('501\n'))
+  on('fs.list', () => ({ value: [{ name: '-work', kind: 'dir', size: 0, mtimeMs: 0, isLink: false }] }))
+  on('fs.exists', () => ({ value: true }))
+  on('fs.read', async (_, e) => {
+    reads.push(e.path)
+    if (clearDuringRead) {
+      clearDuringRead = false
+      await $.session.end({ reason: 'clear', sessionId: session, resume: { id: session } })
+      session = 'third'
+    }
+    return { value: { base64: GRAY16 } }
+  })
+
+  await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
+  await clock.advance(200)
+  draft = '[Image #2]'
+  await clock.advance(200)
+  draft = '[Image #2] [Image #1]'
+  await clock.advance(200)
+  const dir = '/tmp/claude-501/-work/first/images'
+  expect(reads).toEqual([`${dir}/1.png`, `${dir}/2.png`, `${dir}/1.png`])
+
+  draft = ''
+  await clock.advance(200)
+  draft = '[Image #2]'
+  await clock.advance(200)
+  expect(reads.length).toBe(4)
+  await $.session.end({ reason: 'clear', sessionId: session, resume: { id: session } })
+  session = 'second'
+  await clock.advance(200)
+  expect(reads.at(-1)).toBe('/tmp/claude-501/-work/second/images/2.png')
+
+  clearDuringRead = true
+  draft = '[Image #3]'
+  await clock.advance(200)
+  await clock.advance(200)
+  expect(reads.at(-1)).toBe('/tmp/claude-501/-work/third/images/3.png')
+})
+
+test('最多缓存前 32 张缩略图，移除队首后按草稿顺序补位', async ($, on) => {
+  const clock = mock.clock(on)
+  const tags = Array.from({ length: 35 }, (_, i) => `[Image #${i + 1}]`)
+  const reads: string[] = []
+  on('session.start', () => ({ cwd: '/work' }))
+  on('session.id', () => ({ value: 'many' }))
+  on('prompt.read', () => ({ value: { text: tags.join(' '), cursor: 0 } }))
+  on('env.get', () => ({ value: undefined }))
+  on('process.run', () => ran('501\n'))
+  on('fs.list', () => ({ value: [{ name: '-work', kind: 'dir', size: 0, mtimeMs: 0, isLink: false }] }))
+  on('fs.exists', () => ({ value: true }))
+  on('fs.read', (_, e) => {
+    reads.push(e.path)
+    return { value: { base64: GRAY16 } }
+  })
+  on('ui.render', () => ({ type: 'Text', props: {}, children: [] }))
+
+  await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
+  await clock.advance(200)
+  expect(reads.length).toBe(32)
+  const mount = (bodyColumns: number) => $.ui.mount({
+    ...BAND, surface: 'terminal', viewport: { columns: 260, rows: 40 }, props: { ...BAND.props, isCollapsed: false, bodyColumns },
+  })
+  const wide = await mount(250)
+  expect((await wide.findAll({ type: 'Raster' })).length).toBe(32)
+  expect(await wide.find({ type: 'Text', text: '+3' })).toBeDefined()
+  await wide.unmount()
+
+  tags.shift()
+  await clock.advance(200)
+  expect(reads.length).toBe(33)
+  expect(reads.at(-1)).toBe('/tmp/claude-501/-work/many/images/33.png')
+  const narrow = await mount(36)
+  expect((await narrow.findAll({ type: 'Raster' })).length).toBe(4)
+  expect(await narrow.find({ type: 'Text', text: '+30' })).toBeDefined()
+  await narrow.unmount()
+
+  // 仅隐藏部分变动，计数仍应更新。225 列能放 32 张，但加上计数只能放 31 张。
+  tags.pop()
+  await clock.advance(200)
+  expect(reads.length).toBe(33)
+  const edge = await mount(225)
+  expect((await edge.findAll({ type: 'Raster' })).length).toBe(31)
+  expect(await edge.find({ type: 'Text', text: '+2' })).toBeDefined()
+  await edge.unmount()
+})
 
 for (const [platform, env, root] of [
   ['macOS and Linux', { CLAUDE_CODE_TMPDIR: '/scratch/' }, '/scratch/claude-501'],

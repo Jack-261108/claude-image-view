@@ -50,16 +50,16 @@ export function fitCells(size: Size | null, tileRows = TILE_ROWS): Cells {
  * When even one-row tiles are too wide, only the first ones that fit beside a `+N` label for
  * the rest; none when the band is too small for one tile.
  */
-export function fitRow(sizes: readonly (Size | null)[], maxRows: number, bodyColumns: number): Cells[] {
+export function fitRow(sizes: readonly (Size | null)[], maxRows: number, bodyColumns: number, total = sizes.length): Cells[] {
   if (maxRows < TILE_CHROME_ROWS + 1) return []
   const tallest = Math.min(TILE_ROWS, maxRows - TILE_CHROME_ROWS)
   for (let tileRows = tallest; tileRows > 1; tileRows--) {
     const cells = sizes.map(size => fitCells(size, tileRows))
-    if (rowWidth(cells, 0) <= bodyColumns) return cells
+    if (rowWidth(cells, total - cells.length) <= bodyColumns) return cells
   }
   const cells = sizes.map(size => fitCells(size, 1))
   let count = cells.length
-  while (count > 0 && rowWidth(cells.slice(0, count), cells.length - count) > bodyColumns) count--
+  while (count > 0 && rowWidth(cells.slice(0, count), total - count) > bodyColumns) count--
   return cells.slice(0, count)
 }
 

@@ -10,8 +10,10 @@ import type { Thumb } from './png'
 // Pasting an image raises no prompt.edit (the tag only shows up on the next keystroke),
 // so the draft is polled instead.
 const POLL_MS = 200
+// 预览栏从左到右显示。最多保留 32 张，缩略图的 RGB 数据合计不超过 864 KiB。
+const MAX_PREVIEWS = 32
 
-const images = atom({ plugin: 'image-view', key: 'images' } as const, [] as PastedImage[])
+const images = atom({ plugin: 'image-view', key: 'images' } as const, { items: [] as PastedImage[], total: 0 })
 
 let tmpRoot: string | undefined
 let found: { sessionId: string; dir: string } | undefined
@@ -21,13 +23,10 @@ let shownKey: string | undefined
 // The list last written, so a poll that finds the same tiles doesn't redraw the band.
 let written: string | undefined
 let isChecking = false
-const sizes = new Map<string, Size | null>()
-// Files whose first bytes aren't a PNG's: they never will be, so they aren't read again.
-const notPng = new Set<string>()
-// Source files sips couldn't convert, so a broken paste isn't retried on every poll.
-const unconvertible = new Set<string>()
-// Small decoded copies for terminals that can't draw pictures, which get colored blocks instead.
-const thumbs = new Map<string, Thumb | null>()
+// 每个图片编号只保留一条记录，包括无效 PNG 和转换失败的来源路径。
+type CachedPreview = { source: string; preview: { size: Size | null; thumb: Thumb | null } | null }
+type PreviewCache = Map<number, CachedPreview>
+let sessionCache: PreviewCache = new Map()
 let pictures: boolean | undefined
 
 // Claude Code doesn't tell mods whether its Image draws a picture, so go by the environment
@@ -84,61 +83,79 @@ async function imagesDir($: EngineInterface): Promise<string | undefined> {
 // Pastes are cached as <n>.png or <n>.webp (or another format), but the terminal only
 // decodes PNG, so anything else is converted once to <session>/image-view-<n>.png.
 // sips ships with macOS only, so on Linux a non-PNG paste still shows "no preview".
-async function pngFor($: EngineInterface, dir: string, n: number): Promise<string | undefined> {
+async function pngFor($: EngineInterface, cache: PreviewCache, dir: string, n: number): Promise<string | undefined> {
   const png = `${dir}/${n}.png`
   if (await $.fs.exists(png)) return png
   const out = `${dir.replace(/\/images$/, '')}/image-view-${n}.png`
   if (await $.fs.exists(out)) return out
   const entries = await $.fs.list(dir).catch(() => [])
   const source = entries.find(entry => entry.kind === 'file' && entry.name.startsWith(`${n}.`))
-  if (source === undefined) return undefined
+  if (source === undefined) {
+    cache.delete(n)
+    return undefined
+  }
   const sourcePath = `${dir}/${source.name}`
-  if (unconvertible.has(sourcePath)) return undefined
+  const cached = cache.get(n)
+  if (cached?.source === sourcePath && !cached.preview) return undefined
   const { exitCode } = await $.process
     .run(['sips', '-s', 'format', 'png', '-Z', '800', sourcePath, '--out', out])
     .catch(() => ({ exitCode: 1 }))
   if (exitCode === 0) return out
-  unconvertible.add(sourcePath)
+  cache.set(n, { source: sourcePath, preview: null })
   return undefined
 }
 
-async function describe($: EngineInterface, dir: string | undefined, n: number): Promise<PastedImage> {
-  const path = dir === undefined ? undefined : await pngFor($, dir, n)
-  if (path === undefined || notPng.has(path)) return { n, path: null, size: null }
-  if (!sizes.has(path)) {
-    const headerOnly = await canDrawPictures($)
-    const data = await $.fs.read(path, headerOnly ? { as: 'bytes', length: 24 } : { as: 'bytes' }).catch(() => undefined)
-    const size = data && pngSize(data.base64)
-    if (data && size === null) {
-      // 前 24 字节编码为 32 个无填充的 Base64 字符。文件头未写完时留待下次重试。
-      if (data.base64.length >= 32 && data.base64[31] !== '=') notPng.add(path)
-      return { n, path: null, size: null }
-    }
-    sizes.set(path, size ?? null)
-    if (data && !headerOnly) thumbs.set(path, decodeThumb(Uint8Array.fromBase64(data.base64)))
+async function describe($: EngineInterface, cache: PreviewCache, dir: string | undefined, n: number): Promise<PastedImage> {
+  const missing = { n, path: null, size: null }
+  const path = dir === undefined ? undefined : await pngFor($, cache, dir, n)
+  if (path === undefined) return missing
+  const cached = cache.get(n)
+  if (cached?.source === path) return cached.preview ? { n, path, size: cached.preview.size } : missing
+
+  const headerOnly = await canDrawPictures($)
+  const data = await $.fs.read(path, headerOnly ? { as: 'bytes', length: 24 } : { as: 'bytes' }).catch(() => undefined)
+  const size = data && pngSize(data.base64)
+  if (data && size === null) {
+    // 前 24 字节编码为 32 个无填充的 Base64 字符。文件头未写完时留待下次重试。
+    if (data.base64.length >= 32 && data.base64[31] !== '=') cache.set(n, { source: path, preview: null })
+    else cache.delete(n)
+    return missing
   }
-  return { n, path, size: sizes.get(path) ?? null }
+  const thumb = data && !headerOnly ? decodeThumb(Uint8Array.fromBase64(data.base64)) : null
+  cache.set(n, { source: path, preview: { size: size ?? null, thumb } })
+  return { n, path, size: size ?? null }
 }
 
-async function show($: EngineInterface, draft: string) {
-  const numbers = imageNumbers(draft)
-  const key = numbers.join(',')
+async function show($: EngineInterface) {
+  // 会话切换时替换整个缓存，旧轮询的异步读取只能写回旧缓存。
+  const cache = sessionCache
+  const numbers = imageNumbers((await $.prompt.read()).text)
+  const active = numbers.slice(0, MAX_PREVIEWS)
+  const key = `${numbers.length}:${active.join(',')}`
   if (key === shownKey) return
-  const dir = numbers.length > 0 ? await imagesDir($) : undefined
-  const list: PastedImage[] = []
-  for (const n of numbers) list.push(await describe($, dir, n))
-  shownKey = list.every(image => image.path !== null) ? key : undefined
-  const json = JSON.stringify(list)
+  const keep = new Set(active)
+  for (const n of cache.keys()) if (!keep.has(n)) cache.delete(n)
+
+  const dir = active.length > 0 ? await imagesDir($) : undefined
+  if (cache !== sessionCache) return
+  const items: PastedImage[] = []
+  for (const n of active) {
+    items.push(await describe($, cache, dir, n))
+    if (cache !== sessionCache) return
+  }
+  shownKey = items.every(image => image.path !== null) ? key : undefined
+  const row = { items, total: numbers.length }
+  const json = JSON.stringify(row)
   if (json === written) return
-  await update($, images, () => list)
-  written = json
+  await update($, images, () => row)
+  if (cache === sessionCache) written = json
 }
 
 async function check($: EngineInterface) {
   if (isChecking) return
   isChecking = true
   try {
-    await show($, (await $.prompt.read()).text)
+    await show($)
   } finally {
     isChecking = false
   }
@@ -151,15 +168,23 @@ export const register: Register = on => {
     return next(e)
   })
 
+  on('session.end', (_, e, next) => {
+    sessionCache = new Map()
+    found = undefined
+    shownKey = undefined
+    written = undefined
+    return next(e)
+  })
+
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     if (e.surface !== 'terminal' || e.props.hasSurvey) return next(e)
-    const list = await read($, images)
-    if (list.length === 0) return next(e)
+    const { items: list, total } = await read($, images)
+    if (!list?.length) return next(e)
 
     const { Box, Image, Raster, Text } = $.ui.resolve(e)
-    const cells = fitRow(list.map(image => image.size), e.props.maxRows, e.props.bodyColumns)
+    const cells = fitRow(list.map(image => image.size), e.props.maxRows, e.props.bodyColumns, total)
     if (cells.length === 0) return next(e)
-    const hidden = list.length - cells.length
+    const hidden = total - cells.length
     const below = await next(e)
 
     return (
@@ -167,18 +192,20 @@ export const register: Register = on => {
         <Box flexDirection="row" columnGap={1}>
           {list.slice(0, cells.length).map((image, i) => {
             const { columns, rows } = cells[i] ?? { columns: 4, rows: 1 }
+            const cached = sessionCache.get(image.n)
+            const thumb = cached?.source === image.path ? cached.preview?.thumb : null
             return (
               <Box key={`tile-${image.n}`} flexDirection="column" alignItems="center" borderStyle="round" borderDimColor>
                 {image.path === null ? (
                   <Box width={columns} height={rows} alignItems="center" justifyContent="center">
                     <Text dimColor wrap="truncate">no preview</Text>
                   </Box>
-                ) : thumbs.get(image.path) ? (
+                ) : thumb ? (
                   <Raster
                     key={`blocks-${image.n}`}
                     columns={columns}
                     rows={rows}
-                    cells={blockCells(thumbs.get(image.path)!, columns, rows)}
+                    cells={blockCells(thumb, columns, rows)}
                   />
                 ) : (
                   <Image
