@@ -106,18 +106,16 @@ async function describe($: EngineInterface, dir: string | undefined, n: number):
   const path = dir === undefined ? undefined : await pngFor($, dir, n)
   if (path === undefined || notPng.has(path)) return { n, path: null, size: null }
   if (!sizes.has(path)) {
-    const base64 = await $.fs.read(path, { as: 'bytes' }).then(
-      bytes => bytes.base64,
-      () => undefined, // too big to read: still drawable, just without its aspect ratio
-    )
-    const head = base64 === undefined ? undefined : pngSize(base64)
-    if (head === null) {
-      // A file no longer than the 24-byte header may still be being written; a longer one is settled.
-      if (base64!.length > 32) notPng.add(path)
+    const headerOnly = await canDrawPictures($)
+    const data = await $.fs.read(path, headerOnly ? { as: 'bytes', length: 24 } : { as: 'bytes' }).catch(() => undefined)
+    const size = data && pngSize(data.base64)
+    if (data && size === null) {
+      // 前 24 字节编码为 32 个无填充的 Base64 字符。文件头未写完时留待下次重试。
+      if (data.base64.length >= 32 && data.base64[31] !== '=') notPng.add(path)
       return { n, path: null, size: null }
     }
-    sizes.set(path, head ?? null)
-    if (base64 !== undefined && !(await canDrawPictures($))) thumbs.set(path, decodeThumb(Uint8Array.fromBase64(base64)))
+    sizes.set(path, size ?? null)
+    if (data && !headerOnly) thumbs.set(path, decodeThumb(Uint8Array.fromBase64(data.base64)))
   }
   return { n, path, size: sizes.get(path) ?? null }
 }

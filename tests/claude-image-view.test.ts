@@ -120,9 +120,10 @@ test('a tile with no preview is neither re-read nor redrawn on every poll', asyn
   on('fs.list', () => ({ value: [{ name: '-work', kind: 'dir', size: 0, mtimeMs: 0, isLink: false }] }))
   // #1 is a JPEG under a .png name; #2 was never cached.
   on('fs.exists', ($, e) => ({ value: e.path === dir || e.path === `${dir}/1.png` }))
-  on('fs.read', () => {
+  on('fs.read', (_, e) => {
     reads++
-    return { value: { base64: btoa('\xff\xd8\xff\xe0 this is a jpeg, not a png...') } }
+    const jpeg = '\xff\xd8\xff\xe0 this is a jpeg, not a png...'
+    return { value: { base64: btoa(jpeg.slice(0, e.length)) } }
   })
   on('state.set', ($, e, next) => {
     writes++
@@ -178,8 +179,9 @@ test('a file still too short to hold a PNG header is read again on the next poll
   on('session.id', () => ({ value: 'sess-4' }))
   on('fs.list', () => ({ value: [{ name: '-work', kind: 'dir', size: 0, mtimeMs: 0, isLink: false }] }))
   on('fs.exists', () => ({ value: true }))
-  // The first poll catches the file mid-write, after only 10 bytes.
-  on('fs.read', () => ({ value: { base64: reads++ === 0 ? pngHead(500, 500).slice(0, 16) : pngHead(500, 500) } }))
+  // 23 字节和 24 字节的 Base64 编码都是 32 个字符，前者需要重试。
+  const header = atob(pngHead(500, 500))
+  on('fs.read', (_, e) => ({ value: { base64: btoa(header.slice(0, reads++ === 0 ? 23 : e.length)) } }))
   on('ui.render', () => ({ type: 'Text', props: {}, children: ['engine band'] }))
 
   await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
@@ -328,11 +330,16 @@ for (const [name, env, drawn, notDrawn] of [
     on('session.id', () => ({ value: session }))
     on('fs.list', () => ({ value: [{ name: '-work', kind: 'dir', ...entry }] }))
     on('fs.exists', (_, e) => ({ value: e.path === dir || e.path === `${dir}/1.png` }))
-    on('fs.read', () => ({ value: { base64: RGBA } }))
+    const reads: [number, number | undefined][] = []
+    on('fs.read', (_, { offset = 0, length }) => {
+      reads.push([offset, length])
+      return { value: { base64: btoa(atob(RGBA).slice(offset).slice(0, length)) } }
+    })
     on('ui.render', () => ({ type: 'Text', props: {}, children: ['engine band'] }))
 
     await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
     await clock.advance(200)
+    expect(reads).toEqual([[0, drawn === 'Image' ? 24 : undefined]])
 
     const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
     expect(await ui.find({ type: notDrawn })).toBeUndefined()
