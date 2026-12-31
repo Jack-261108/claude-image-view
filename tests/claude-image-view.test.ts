@@ -113,6 +113,7 @@ test('a tile with no preview is neither re-read nor redrawn on every poll', asyn
   let reads = 0
   let writes = 0
   let conversions = 0
+  const scans: number[] = []
   on('session.start', () => ({ cwd: '/work' }))
   on('prompt.read', () => ({ value: { text: draft, cursor: draft.length } }))
   on('env.get', ($, e) => ({ value: GHOSTTY[e.name] }))
@@ -124,9 +125,11 @@ test('a tile with no preview is neither re-read nor redrawn on every poll', asyn
   on('session.id', () => ({ value: 'sess-2' }))
   // 第一张是扩展名错误的 JPEG，第二张转换失败，第三张缺失。
   const entry = { size: 0, mtimeMs: 0, isLink: false }
-  on('fs.list', (_, e) => ({
-    value: e.path === dir ? [{ name: '2.webp', kind: 'file', ...entry }] : [{ name: '-work', kind: 'dir', ...entry }],
-  }))
+  on('fs.list', (_, e) => {
+    if (e.path !== dir) return { value: [{ name: '-work', kind: 'dir', ...entry }] }
+    scans.push(clock.now())
+    return { value: [{ name: '2.webp', kind: 'file', ...entry }] }
+  })
   on('fs.exists', ($, e) => ({ value: e.path === dir || e.path === `${dir}/1.png` }))
   on('fs.read', (_, e) => {
     reads++
@@ -146,6 +149,7 @@ test('a tile with no preview is neither re-read nor redrawn on every poll', asyn
   expect(reads).toBe(1)
   expect(conversions).toBe(1)
   expect(writes).toBe(1)
+  expect(scans).toEqual([200, 400])
 
   draft = '[Image #3]'
   await clock.advance(200)
@@ -207,6 +211,54 @@ test('a file still too short to hold a PNG header is read again on the next poll
   expect(reads).toBe(2)
   const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
   expect((await ui.find({ type: 'Image' }))?.props).toMatchObject({ source: { file: `${dir}/1.png`, format: 'png' } })
+})
+
+test('缺失图片独立退避，加载新图和已就绪的图片不受影响', async ($, on) => {
+  const clock = mock.clock(on)
+  const dir = '/tmp/claude-501/-work/backoff/images'
+  let draft = '[Image #1] [Image #2]'
+  let ready = false
+  let lists = 0
+  const probes: number[] = []
+  const reads: string[] = []
+  let firstChecks = 0
+  on('session.start', () => ({ cwd: '/work' }))
+  on('session.id', () => ({ value: 'backoff' }))
+  on('prompt.read', () => ({ value: { text: draft, cursor: draft.length } }))
+  on('env.get', (_, e) => ({ value: GHOSTTY[e.name] }))
+  on('process.run', () => ran('501\n'))
+  on('fs.list', (_, e) => {
+    if (e.path === dir) {
+      lists++
+      return { value: [] }
+    }
+    return { value: [{ name: '-work', kind: 'dir', size: 0, mtimeMs: 0, isLink: false }] }
+  })
+  on('fs.exists', (_, e) => {
+    if (e.path === `${dir}/2.png`) {
+      probes.push(clock.now())
+      return { value: ready }
+    }
+    if (e.path === `${dir}/1.png`) firstChecks++
+    return { value: e.path === dir || e.path === `${dir}/1.png` || e.path === `${dir}/3.png` }
+  })
+  on('fs.read', (_, e) => {
+    reads.push(e.path)
+    return { value: { base64: pngHead(500, 500) } }
+  })
+
+  await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
+  await clock.advance(10000)
+  expect(probes).toEqual([200, 400, 800, 1600, 3200, 6400])
+  expect(lists).toBe(6)
+  draft += ' [Image #3]'
+  await clock.advance(200)
+  expect(reads).toEqual([`${dir}/1.png`, `${dir}/3.png`])
+  ready = true
+  await clock.advance(10000)
+  expect(probes).toEqual([200, 400, 800, 1600, 3200, 6400, 11400])
+  expect(firstChecks).toBe(1)
+  expect(reads).toEqual([`${dir}/1.png`, `${dir}/3.png`, `${dir}/2.png`])
 })
 
 test('a webp paste is converted to PNG once and drawn from the converted file', async ($, on) => {
@@ -365,6 +417,236 @@ for (const [name, env, drawn, notDrawn] of [
   })
 }
 
+const previewBand = { ...BAND, surface: 'terminal', props: { ...BAND.props, isCollapsed: false } } as const
+
+test('字符画读取超限后只复查文件信息，文件变小后恢复预览', async ($, on) => {
+  const clock = mock.clock(on)
+  const reads: number[] = []
+  const stats: number[] = []
+  let large = true
+  on('session.start', () => ({ cwd: '/work' }))
+  on('session.id', () => ({ value: 'oversize' }))
+  on('prompt.read', () => ({ value: { text: '[Image #1]', cursor: 10 } }))
+  on('env.get', () => ({ value: undefined }))
+  on('process.run', () => ran('501\n'))
+  on('fs.list', () => ({ value: [{ name: '-work', kind: 'dir', size: 0, mtimeMs: 0, isLink: false }] }))
+  on('fs.exists', () => ({ value: true }))
+  on('fs.stat', () => {
+    stats.push(clock.now())
+    return { value: { kind: 'file', size: large ? 5 * 1024 * 1024 : atob(GRAY16).length, mtimeMs: 0, isLink: false } }
+  })
+  on('fs.read', () => {
+    reads.push(clock.now())
+    return large ? { deny: '文件超过 4 MiB' } : { value: { base64: GRAY16 } }
+  })
+
+  await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
+  await clock.advance(12000)
+  expect(stats).toEqual([400, 800, 1600, 3200, 6400, 11400])
+  expect(reads).toEqual([200, 400])
+  large = false
+  await clock.advance(10000)
+  expect(reads).toEqual([200, 400, 16400])
+  const ui = await $.ui.mount(previewBand)
+  expect(await ui.find({ type: 'Raster' })).toBeDefined()
+  await ui.unmount()
+})
+
+test('转换失败后只在源文件变化时重试，临时文件改名为 PNG 后直接显示', async ($, on) => {
+  const clock = mock.clock(on)
+  const dir = '/tmp/claude-501/-work/convert/images'
+  const out = '/tmp/claude-501/-work/convert/image-view-1.png'
+  const conversions: string[] = []
+  const reads: string[] = []
+  const file = { kind: 'file', size: 64, mtimeMs: 0, isLink: false } as const
+  let complete = false
+  on('session.start', () => ({ cwd: '/work' }))
+  on('session.id', () => ({ value: 'convert' }))
+  on('prompt.read', () => ({ value: { text: '[Image #1] [Image #2] [Image #3]', cursor: 0 } }))
+  on('env.get', (_, e) => ({ value: GHOSTTY[e.name] }))
+  on('fs.list', (_, e) => {
+    if (e.path !== dir) return { value: [{ ...file, name: '-work', kind: 'dir' }] }
+    return {
+      value: [
+        { ...file, name: '1.webp', mtimeMs: complete ? 1 : 0 },
+        { ...file, name: complete ? '2.png' : '2.png.tmp' },
+        { ...file, name: '3.jpg', size: complete ? 256 : 64 },
+      ],
+    }
+  })
+  // 第一次转换失败后，目标路径已存在，但其中只有残缺的输出。
+  on('fs.exists', (_, e) => ({
+    value: e.path === dir || (e.path === out && conversions.length > 0) || (complete && e.path === `${dir}/2.png`),
+  }))
+  on('process.run', (_, e) => {
+    if (e.argv[0] === 'id') return ran('501\n')
+    const source = e.argv[6]!
+    conversions.push(source)
+    if (!complete && source.endsWith('3.jpg')) return { deny: 'sips timed out' }
+    return { value: { ...ran('').value, exitCode: complete ? 0 : 1 } }
+  })
+  on('fs.read', (_, e) => {
+    reads.push(e.path)
+    return { value: { base64: pngHead(400, 300) } }
+  })
+
+  await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
+  await clock.advance(1400)
+  expect(reads).toEqual([])
+  complete = true
+  await clock.advance(6000)
+  expect(reads).toEqual([out, `${dir}/2.png`, '/tmp/claude-501/-work/convert/image-view-3.png'])
+  expect(conversions).toEqual([`${dir}/1.webp`, `${dir}/3.jpg`, `${dir}/1.webp`, `${dir}/3.jpg`])
+})
+
+test('缺少 sips 时停止查询该图片，避免反复启动进程', async ($, on) => {
+  const clock = mock.clock(on)
+  const dir = '/tmp/claude-501/-work/no-sips/images'
+  const entry = { size: 64, mtimeMs: 0, isLink: false }
+  let conversions = 0
+  let scans = 0
+  on('session.start', () => ({ cwd: '/work' }))
+  on('session.id', () => ({ value: 'no-sips' }))
+  on('prompt.read', () => ({ value: { text: '[Image #1] [Image #2]', cursor: 0 } }))
+  on('env.get', () => ({ value: undefined }))
+  on('fs.exists', (_, e) => ({ value: e.path === dir }))
+  on('fs.list', (_, e) => {
+    if (e.path !== dir) return { value: [{ ...entry, kind: 'dir', name: '-work' }] }
+    scans++
+    return { value: [{ ...entry, kind: 'file', name: '1.jpg' }, { ...entry, kind: 'file', name: '2.webp' }] }
+  })
+  on('process.run', (_, e) => {
+    if (e.argv[0] === 'id') return ran('501\n')
+    conversions++
+    return conversions === 1 ? { deny: 'spawn sips ENOENT' } : { value: { ...ran('').value, exitCode: 127 } }
+  })
+  await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
+  await clock.advance(12000)
+  expect(conversions).toBe(2)
+  expect(scans).toBe(1)
+})
+
+for (const mode of ['image', 'blocks'] as const) {
+  test(`${mode} 模式下长期缺失的 PNG 开始写入后恢复 200 毫秒的重试间隔`, async ($, on) => {
+    const clock = mock.clock(on)
+    const dir = '/tmp/claude-501/-work/late/images'
+    const reads: number[] = []
+    const file = () => clock.now() >= 11600 ? GRAY16 : GRAY16.slice(0, mode === 'image' ? 16 : 44)
+    on('session.start', () => ({ cwd: '/work' }))
+    on('session.id', () => ({ value: 'late' }))
+    on('prompt.read', () => ({ value: { text: '[Image #1]', cursor: 10 } }))
+    on('env.get', (_, e) => ({ value: e.name === 'CLAUDE_IMAGE_VIEW_RENDERER' ? mode : undefined }))
+    on('process.run', () => ran('501\n'))
+    on('fs.list', (_, e) => ({ value: e.path === dir ? [] : [{ name: '-work', kind: 'dir', size: 0, mtimeMs: 0, isLink: false }] }))
+    on('fs.exists', (_, e) => ({ value: e.path === dir || (e.path === `${dir}/1.png` && clock.now() >= 11400) }))
+    on('fs.stat', () => ({ value: { kind: 'file', size: atob(file()).length, mtimeMs: 0, isLink: false } }))
+    on('fs.read', (_, e) => {
+      reads.push(clock.now())
+      return { value: { base64: btoa(atob(file()).slice(0, e.length)) } }
+    })
+
+    await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
+    await clock.advance(12000)
+    expect(reads).toEqual([11400, 11600])
+    const ui = await $.ui.mount(previewBand)
+    expect(await ui.find({ type: mode === 'image' ? 'Image' : 'Raster' })).toBeDefined()
+    await ui.unmount()
+  })
+}
+
+test('加载新图片期间，已发布的字符画仍可重绘', async ($, on) => {
+  const clock = mock.clock(on)
+  let draft = '[Image #1]'
+  on('session.start', () => ({ cwd: '/work' }))
+  on('session.id', () => ({ value: 'swap' }))
+  on('prompt.read', () => ({ value: { text: draft, cursor: draft.length } }))
+  on('env.get', () => ({ value: undefined }))
+  on('process.run', () => ran('501\n'))
+  on('fs.list', () => ({ value: [{ name: '-work', kind: 'dir', size: 0, mtimeMs: 0, isLink: false }] }))
+  on('fs.exists', () => ({ value: true }))
+  on('fs.read', async (_, e) => {
+    if (e.path.endsWith('/2.png')) await clock.sleep(400)
+    return { value: { base64: GRAY16 } }
+  })
+  let slowRender = false
+  let startedAt = 0
+  on('ui.render', async () => {
+    if (slowRender) {
+      startedAt = clock.now()
+      await clock.sleep(600)
+    }
+    return { type: 'Text', props: {}, children: [] }
+  })
+
+  await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
+  await clock.advance(200)
+  draft = '[Image #2]'
+  await clock.advance(200)
+  const oldRow = await $.ui.mount(previewBand)
+  expect(await oldRow.find({ type: 'Text', text: '#1' })).toBeDefined()
+  expect(await oldRow.find({ type: 'Raster' })).toBeDefined()
+  expect(await oldRow.find({ type: 'Image' })).toBeUndefined()
+  await oldRow.unmount()
+
+  // 另一轮渲染跨过新列表的发布时间，仍应能画出字符画。
+  slowRender = true
+  const inFlight = $.ui.mount(previewBand)
+  await clock.settle()
+  expect(startedAt).toBe(400)
+  slowRender = false
+  await clock.advance(600)
+  const during = await inFlight
+  expect(await during.find({ type: 'Raster' })).toBeDefined()
+  await during.unmount()
+  const newRow = await $.ui.mount(previewBand)
+  expect(await newRow.find({ type: 'Text', text: '#2' })).toBeDefined()
+  expect(await newRow.find({ type: 'Raster' })).toBeDefined()
+  await newRow.unmount()
+})
+
+test('PNG 头部完整但像素尚未写完时，自动重试并刷新字符画', async ($, on) => {
+  const clock = mock.clock(on)
+  const reads: number[] = []
+  let writes = 0
+  on('session.start', () => ({ cwd: '/work' }))
+  on('session.id', () => ({ value: 'partial' }))
+  on('prompt.read', () => ({ value: { text: '[Image #1]', cursor: 10 } }))
+  on('env.get', () => ({ value: undefined }))
+  on('process.run', () => ran('501\n'))
+  on('fs.list', () => ({ value: [{ name: '-work', kind: 'dir', size: 0, mtimeMs: 0, isLink: false }] }))
+  on('fs.exists', () => ({ value: true }))
+  const file = () => clock.now() < 3200 ? RGBA.slice(0, 44) : RGBA
+  on('fs.stat', () => ({ value: { kind: 'file', size: atob(file()).length, mtimeMs: 0, isLink: false } }))
+  on('fs.read', () => {
+    reads.push(clock.now())
+    return { value: { base64: file() } }
+  })
+  on('state.set', (_, e, next) => {
+    writes++
+    return next(e)
+  })
+  on('ui.render', () => ({ type: 'Text', props: {}, children: [] }))
+
+  await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
+  // 文件一直停留在 33 字节，首次重试后只查元数据，文件变大时才重新解码。
+  await clock.advance(3000)
+  expect(reads).toEqual([200, 400])
+  expect(writes).toBe(1)
+  const pending = await $.ui.mount(previewBand)
+  expect(await pending.find({ type: 'Text', text: 'no preview' })).toBeDefined()
+  expect(await pending.find({ type: 'Image' })).toBeUndefined()
+  expect(await pending.find({ type: 'Raster' })).toBeUndefined()
+  await pending.unmount()
+  await clock.advance(200)
+  const ui = await $.ui.mount(previewBand)
+  expect((await ui.find({ type: 'Raster' }))?.props).toMatchObject({ columns: 19, rows: 6 })
+  expect(await ui.find({ type: 'Image' })).toBeUndefined()
+  await ui.unmount()
+  await clock.advance(10000)
+  expect(reads).toEqual([200, 400, 3200])
+  expect(writes).toBe(2)
+})
+
 test('仅保留草稿仍引用的预览，清空草稿或切换会话后重新读取', async ($, on) => {
   const clock = mock.clock(on)
   let session = 'first'
@@ -470,8 +752,9 @@ for (const [platform, env, root] of [
   test(`on ${platform} the cache is found where Claude Code nests its temp folder`, async ($, on) => {
     const clock = mock.clock(on)
     const listed: string[] = []
+    let draft = 'see [Image #1]'
     on('session.start', () => ({ cwd: '/work' }))
-    on('prompt.read', () => ({ value: { text: 'see [Image #1]', cursor: 14 } }))
+    on('prompt.read', () => ({ value: { text: draft, cursor: draft.length } }))
     on('env.get', (_, e) => ({ value: (env as Record<string, string>)[e.name] }))
     on('process.run', () => ran('501\n'))
     on('session.id', () => ({ value: 'sess-tmp' }))
@@ -486,5 +769,14 @@ for (const [platform, env, root] of [
 
     // CLAUDE_CODE_TMPDIR (or %TEMP%) is the base Claude Code makes its own folder in, not that folder.
     expect(listed[0]).toBe(root)
+    // 会话目录还没出现也要退避。标签移除后再次出现应立即重新查找。
+    await clock.advance(9800)
+    expect(listed.length).toBe(6)
+    draft = ''
+    await clock.advance(2000)
+    expect(listed.length).toBe(6)
+    draft = '[Image #1]'
+    await clock.advance(200)
+    expect(listed.length).toBe(7)
   })
 }
