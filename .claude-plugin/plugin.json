@@ -7,8 +7,8 @@
     "name": "Jarrod Watts",
     "url": "https://github.com/jarrodwatts"
   },
-  "homepage": "https://github.com/jarrodwatts/claude-image-view",
-  "repository": "https://github.com/jarrodwatts/claude-image-view",
+  "homepage": "https://github.com/Jack-261108/claude-image-view",
+  "repository": "https://github.com/Jack-261108/claude-image-view",
   "license": "MIT",
   "keywords": ["images", "paste", "preview", "thumbnails", "mod", "terminal", "claude-code"],
   "types": "./types/index.d.ts"

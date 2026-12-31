@@ -2,8 +2,8 @@
 
 A Claude Code mod that shows the images you paste, so you see thumbnails above your prompt instead of bare `[Image #1]` tags.
 
-[![License](https://img.shields.io/github/license/jarrodwatts/claude-image-view?v=2)](LICENSE)
-[![Stars](https://img.shields.io/github/stars/jarrodwatts/claude-image-view)](https://github.com/jarrodwatts/claude-image-view/stargazers)
+[![License](https://img.shields.io/github/license/Jack-261108/claude-image-view?v=2)](LICENSE)
+[![Stars](https://img.shields.io/github/stars/Jack-261108/claude-image-view)](https://github.com/Jack-261108/claude-image-view/stargazers)
 
 ![Claude Image View in action](claude-image-view.png)
 
@@ -12,9 +12,7 @@ A Claude Code mod that shows the images you paste, so you see thumbnails above y
 Inside Claude Code, run:
 
 ```
-/plugin marketplace add jarrodwatts/claude-image-view
-/plugin install image-view
-/reload-plugins
+/plugin install image-view --marketplace Jack-261108/claude-image-view
 ```
 
 That's it. Paste an image into the prompt and its thumbnail appears above the input.
@@ -23,13 +21,42 @@ That's it. Paste an image into the prompt and its thumbnail appears above the in
 <summary><strong>Prefer the terminal?</strong></summary>
 
 ```bash
-claude plugin marketplace add jarrodwatts/claude-image-view
-claude plugin install image-view@claude-image-view
+claude plugin install image-view --marketplace Jack-261108/claude-image-view
 ```
 
 Then run `/reload-plugins` inside a session, or start a new one.
 
 </details>
+
+<details>
+<summary><strong>Install from a local checkout</strong></summary>
+
+```bash
+claude plugin install image-view --marketplace "$PWD"
+```
+
+</details>
+
+This repository is private, so installing from another machine needs a GitHub SSH key or credential with access to it.
+
+## Relationship to upstream
+
+This repository is a maintained fork of [jarrodwatts/claude-image-view](https://github.com/jarrodwatts/claude-image-view) by Jarrod Watts. The original project and its MIT license remain the foundation of this work; the fork keeps the same plugin name (`image-view`) and marketplace name (`claude-image-view`).
+
+This fork adds:
+
+- Reading only the first 24 bytes of a PNG to get its size where Claude Code draws real pictures.
+- A bounded preview cache (at most 32 images) with cleanup when tags, drafts, or sessions go away.
+- Exponential backoff retries for missing, still-writing, and failed-conversion files, plus recovery of partially written PNGs.
+- A plugin icon, GitHub Actions CI, strict TypeScript validation, and the `types/base64.d.ts` declaration needed for the built-in Base64 methods.
+
+To pull upstream changes into a local clone:
+
+```bash
+git remote add upstream https://github.com/jarrodwatts/claude-image-view.git
+git fetch upstream
+git merge upstream/main
+```
 
 ## What You See
 
@@ -47,7 +74,7 @@ Paste one or more images and a row of thumbnails sits above the prompt, each lab
 
 - **Thumbnails appear as soon as you paste.** You don't have to type another key first.
 - **Thumbnails keep their shape.** Wide screenshots stay wide and phone shots stay tall.
-- **Always fits on screen.** Tiles shrink to fit the space above the prompt, so the row never scrolls or gets cut off. If there are too many, the row ends with `+N` for the rest.
+- **Always fits on screen.** Tiles shrink to fit the space above the prompt, so the row never scrolls or gets cut off. If there are too many, the row ends with `+N` for the rest. Up to 32 images are previewed at once.
 - **Clears on send.** Once the prompt is sent (or the tags are deleted), the row goes away.
 
 ## How It Works
@@ -55,9 +82,11 @@ Paste one or more images and a row of thumbnails sits above the prompt, each lab
 Claude Code saves every pasted image to a cache folder for the session, as `<tmp>/<project>/<session>/images/<n>.<ext>` in the format it was pasted (`.png`, `.webp`, `.jpg`, ...), and puts an `[Image #n]` tag in the prompt. Claude Image View is a [mod](https://code.claude.com/docs/en/plugins/mods/overview):
 
 1. Every 200ms it reads the prompt box and looks for `[Image #n]` tags. It checks on a timer because pasting an image doesn't raise an edit event.
-2. For each tag it finds the cached file. Kitty graphics only draws PNG from a file, so on macOS anything else (WebP, JPEG, HEIC, GIF, TIFF) is converted once with `sips` to `<session>/image-view-<n>.png`. It reads the size from the PNG header.
+2. For each tag it finds the cached file. Kitty graphics only draws PNG from a file, so on macOS anything else (WebP, JPEG, HEIC, GIF, TIFF) is converted once with `sips` to `<session>/image-view-<n>.png`. The image size comes from the PNG header: where Claude Code draws real pictures, only the first 24 bytes are read; in half-block mode the whole PNG is read and decoded.
 3. It draws the thumbnails in the band above the prompt. Where Claude Code draws pictures (see [Terminal Support](#terminal-support)) it uses Claude Code's `Image` element, and the terminal reads the file itself, so the image data never passes through the mod.
 4. Anywhere else it decodes the PNG itself, averages it down to a small thumbnail, and draws it in colored half blocks (`▀`) with Claude Code's `Raster` element. It's lower resolution than a real picture, but it's the picture.
+5. Up to 32 images are kept in memory for the current draft. Removing a tag, clearing the draft, or ending the session drops the previews that are no longer needed.
+6. Images that are still being written, missing files, and failed conversions are retried with backoff (200ms, doubling up to 5s) without blocking new pastes. Once a failed file stops changing, retries only check its size and modification time instead of reading or converting it again.
 
 ## Terminal Support
 
@@ -76,9 +105,9 @@ Some terminals speak the kitty graphics protocol but still get half blocks, beca
 
 ## Security
 
-Claude Image View is local-only. It makes no network requests. It reads the prompt box, lists Claude Code's temp folder to find the current session's image cache, and reads each pasted image (up to Claude Code's 4 MiB read limit). For a non-PNG paste it runs `sips` and writes one PNG thumbnail into that session's temp folder. On macOS and Linux it runs `id -u` once to find that temp folder. It also reads a few terminal variables (`TERM`, `TERM_PROGRAM`, `TMUX` and similar) to tell which kind of thumbnail Claude Code can draw.
+Claude Image View is local-only. It makes no network requests. It reads the prompt box, lists Claude Code's temp folder to find the current session's image cache, and reads each pasted image. Where Claude Code draws real pictures, only the first 24 bytes of the PNG are read to get its size. Elsewhere the whole PNG is read (up to Claude Code's 4 MiB read limit) and decoded in memory. For a non-PNG paste it runs `sips` and writes one PNG thumbnail into that session's temp folder; a failed conversion is retried only after the source file changes. Missing or still-writing files are retried with backoff, and unchanged failed files are checked by size and modification time only. On macOS and Linux it runs `id -u` once to find that temp folder. It also reads a few terminal variables (`TERM`, `TERM_PROGRAM`, `TMUX` and similar) to tell which kind of thumbnail Claude Code can draw.
 
-Run `claude plugin validate` on the repo to see every event it hooks and every call it makes.
+Run `claude plugin validate . --strict --profile directory` on the repo to see every event it hooks and every call it makes.
 
 ## Requirements
 
@@ -92,7 +121,7 @@ The Claude Desktop app already previews pasted images, so the mod draws nothing 
 
 **Nothing appears when I paste.** Run `/plugin` and check the dim line under the tabs lists `image-view` as an active mod. If it isn't listed, run `/reload-plugins`. If it still isn't, look for an `image-view: hooks module did not load` line above the first prompt of a new session: that means your Claude Code is too old for the mod, so update it.
 
-**The tile says "no preview".** The mod couldn't find the cached file, or the paste isn't a PNG and you're not on macOS, where `sips` converts it. Claude Code may have moved where it stores pasted images. Please [open an issue](https://github.com/jarrodwatts/claude-image-view/issues) with your Claude Code version.
+**The tile says "no preview".** The mod couldn't find the cached file yet, or the paste isn't a PNG and `sips` isn't available (macOS only). In half-block mode, PNGs over Claude Code's 4 MiB read limit can't be decoded. Images still being written are retried automatically. Claude Code may have moved where it stores pasted images. Please [open an issue](https://github.com/Jack-261108/claude-image-view/issues) with your Claude Code version.
 
 **The tile is blocky.** Claude Code doesn't draw pictures in your terminal, so the mod draws the picture in colored half blocks. See [Terminal Support](#terminal-support).
 
@@ -109,7 +138,7 @@ The Claude Desktop app already previews pasted images, so the mod draws nothing 
 ## Development
 
 ```bash
-git clone https://github.com/jarrodwatts/claude-image-view
+git clone https://github.com/Jack-261108/claude-image-view
 cd claude-image-view
 
 # Load it for one session without installing
@@ -120,12 +149,14 @@ claude plugin validate . --strict --profile directory
 claude plugin test .
 ```
 
-Claude Code writes the API types into `.claude-plugin/types/` the first time it loads the mod, and `tsc -p .` type-checks it from then on.
+Claude Code writes the API types into `.claude-plugin/types/` the first time it loads the mod, and `tsc -p .` type-checks it from then on. `types/base64.d.ts` fills in the native `Uint8Array` Base64 methods that the ES2023 type library does not declare.
+
+GitHub Actions runs the same strict validation and tests on every push and pull request, pinned to Node.js 24 and Claude Code 2.1.358 (see `.github/workflows/ci.yml`).
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE). Original work by Jarrod Watts; this fork is maintained at [Jack-261108/claude-image-view](https://github.com/Jack-261108/claude-image-view).
 
 ## Star History
 
-[![Star History Chart](https://api.star-history.com/svg?repos=jarrodwatts/claude-image-view&type=Date)](https://star-history.com/#jarrodwatts/claude-image-view&Date)
+[![Star History Chart](https://api.star-history.com/svg?repos=Jack-261108/claude-image-view&type=Date)](https://star-history.com/#Jack-261108/claude-image-view&Date)
