@@ -116,7 +116,7 @@ cd claude-image-view
 claude --plugin-dir .
 
 # Check it and run the tests
-claude plugin validate .
+claude plugin validate . --strict --profile directory
 claude plugin test .
 ```
 

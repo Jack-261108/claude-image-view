@@ -127,5 +127,5 @@ export function blockCells(thumb: { width: number; height: number; rgb: Uint8Arr
       words[at + 2] = average(column, row * 2 + 1)
     }
   }
-  return (new Uint8Array(words.buffer) as Uint8Array & { toBase64(): string }).toBase64()
+  return new Uint8Array(words.buffer).toBase64()
 }

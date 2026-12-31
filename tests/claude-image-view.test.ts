@@ -62,8 +62,12 @@ const BAND = {
   plugin: 'image-view',
   component: 'AbovePrompt',
   requestId: 'above-prompt',
+  surface: 'terminal',
   viewport: { columns: 120, rows: 40 },
-  props: { hasSurvey: false, isWorking: false, maxRows: 20, bodyColumns: 120, scroll: { offset: 0, bodyRows: 20 }, view: {} },
+  props: {
+    hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 20, bodyColumns: 120,
+    scroll: { offset: 0, bodyRows: 20 }, view: {},
+  },
 } as const
 
 test('a pasted image shows without another keystroke and clears when the draft does', async ($, on) => {
@@ -91,7 +95,7 @@ test('a pasted image shows without another keystroke and clears when the draft d
   await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
   await clock.advance(200)
 
-  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  const ui = await $.ui.mount(BAND)
   const image = await ui.find({ type: 'Image' })
   expect(image?.props).toMatchObject({ source: { file: `${dir}/1.png`, format: 'png' }, columns: 24, rows: 6 })
   // #2 has no cached file, so it gets a placeholder tile instead of a broken Image.
@@ -101,7 +105,7 @@ test('a pasted image shows without another keystroke and clears when the draft d
   // Sending the prompt empties the box.
   draft = ''
   await clock.advance(200)
-  const after = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  const after = await $.ui.mount(BAND)
   expect(await after.find({ type: 'Image' })).toBeUndefined()
   expect(await after.find({ type: 'Text', text: 'engine band' })).toBeDefined()
 })
@@ -175,13 +179,13 @@ test('tiles that don\'t fit become a +N label, and a band too short for one draw
   await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
   await clock.advance(200)
 
-  const narrow = await $.ui.mount({ ...BAND, surface: 'terminal', props: { ...BAND.props, bodyColumns: 36 } })
+  const narrow = await $.ui.mount({ ...BAND, props: { ...BAND.props, bodyColumns: 36 } })
   expect(await narrow.find({ type: 'Text', text: '#4' })).toBeDefined()
   expect(await narrow.find({ type: 'Text', text: '#5' })).toBeUndefined()
   expect(await narrow.find({ type: 'Text', text: '+6' })).toBeDefined()
   await narrow.unmount()
 
-  const short = await $.ui.mount({ ...BAND, surface: 'terminal', props: { ...BAND.props, maxRows: 3 } })
+  const short = await $.ui.mount({ ...BAND, props: { ...BAND.props, maxRows: 3 } })
   expect(await short.find({ type: 'Image' })).toBeUndefined()
   expect(await short.find({ type: 'Text', text: /^\+/ })).toBeUndefined()
   expect(await short.find({ type: 'Text', text: 'engine band' })).toBeDefined()
@@ -209,7 +213,7 @@ test('a file still too short to hold a PNG header is read again on the next poll
   await clock.advance(200)
 
   expect(reads).toBe(2)
-  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  const ui = await $.ui.mount(BAND)
   expect((await ui.find({ type: 'Image' }))?.props).toMatchObject({ source: { file: `${dir}/1.png`, format: 'png' } })
 })
 
@@ -299,7 +303,7 @@ test('a webp paste is converted to PNG once and drawn from the converted file', 
 
   // Converted once (12.webp is not #1's file), then reused on the next poll.
   expect(runs).toEqual([['sips', '-s', 'format', 'png', '-Z', '800', `${dir}/1.webp`, '--out', out]])
-  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  const ui = await $.ui.mount(BAND)
   const image = await ui.find({ type: 'Image' })
   expect(image?.props).toMatchObject({ source: { file: out, format: 'png' }, columns: 24, rows: 6 })
 })
@@ -409,15 +413,13 @@ for (const [name, env, drawn, notDrawn] of [
     await clock.advance(200)
     expect(reads).toEqual([[0, drawn === 'Image' ? 24 : undefined]])
 
-    const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+    const ui = await $.ui.mount(BAND)
     expect(await ui.find({ type: notDrawn })).toBeUndefined()
     // 64x40 is wider than tall: 6 rows of cells, twice as many columns as 6 * 64 / 40 pixels.
     expect((await ui.find({ type: drawn }))?.props).toMatchObject({ columns: 19, rows: 6 })
     await ui.unmount()
   })
 }
-
-const previewBand = { ...BAND, surface: 'terminal', props: { ...BAND.props, isCollapsed: false } } as const
 
 test('字符画读取超限后只复查文件信息，文件变小后恢复预览', async ($, on) => {
   const clock = mock.clock(on)
@@ -447,7 +449,7 @@ test('字符画读取超限后只复查文件信息，文件变小后恢复预�
   large = false
   await clock.advance(10000)
   expect(reads).toEqual([200, 400, 16400])
-  const ui = await $.ui.mount(previewBand)
+  const ui = await $.ui.mount(BAND)
   expect(await ui.find({ type: 'Raster' })).toBeDefined()
   await ui.unmount()
 })
@@ -548,7 +550,7 @@ for (const mode of ['image', 'blocks'] as const) {
     await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
     await clock.advance(12000)
     expect(reads).toEqual([11400, 11600])
-    const ui = await $.ui.mount(previewBand)
+    const ui = await $.ui.mount(BAND)
     expect(await ui.find({ type: mode === 'image' ? 'Image' : 'Raster' })).toBeDefined()
     await ui.unmount()
   })
@@ -582,7 +584,7 @@ test('加载新图片期间，已发布的字符画仍可重绘', async ($, on) 
   await clock.advance(200)
   draft = '[Image #2]'
   await clock.advance(200)
-  const oldRow = await $.ui.mount(previewBand)
+  const oldRow = await $.ui.mount(BAND)
   expect(await oldRow.find({ type: 'Text', text: '#1' })).toBeDefined()
   expect(await oldRow.find({ type: 'Raster' })).toBeDefined()
   expect(await oldRow.find({ type: 'Image' })).toBeUndefined()
@@ -590,7 +592,7 @@ test('加载新图片期间，已发布的字符画仍可重绘', async ($, on) 
 
   // 另一轮渲染跨过新列表的发布时间，仍应能画出字符画。
   slowRender = true
-  const inFlight = $.ui.mount(previewBand)
+  const inFlight = $.ui.mount(BAND)
   await clock.settle()
   expect(startedAt).toBe(400)
   slowRender = false
@@ -598,7 +600,7 @@ test('加载新图片期间，已发布的字符画仍可重绘', async ($, on) 
   const during = await inFlight
   expect(await during.find({ type: 'Raster' })).toBeDefined()
   await during.unmount()
-  const newRow = await $.ui.mount(previewBand)
+  const newRow = await $.ui.mount(BAND)
   expect(await newRow.find({ type: 'Text', text: '#2' })).toBeDefined()
   expect(await newRow.find({ type: 'Raster' })).toBeDefined()
   await newRow.unmount()
@@ -632,13 +634,13 @@ test('PNG 头部完整但像素尚未写完时，自动重试并刷新字符画'
   await clock.advance(3000)
   expect(reads).toEqual([200, 400])
   expect(writes).toBe(1)
-  const pending = await $.ui.mount(previewBand)
+  const pending = await $.ui.mount(BAND)
   expect(await pending.find({ type: 'Text', text: 'no preview' })).toBeDefined()
   expect(await pending.find({ type: 'Image' })).toBeUndefined()
   expect(await pending.find({ type: 'Raster' })).toBeUndefined()
   await pending.unmount()
   await clock.advance(200)
-  const ui = await $.ui.mount(previewBand)
+  const ui = await $.ui.mount(BAND)
   expect((await ui.find({ type: 'Raster' }))?.props).toMatchObject({ columns: 19, rows: 6 })
   expect(await ui.find({ type: 'Image' })).toBeUndefined()
   await ui.unmount()
@@ -718,7 +720,7 @@ test('最多缓存前 32 张缩略图，移除队首后按草稿顺序补位', a
   await clock.advance(200)
   expect(reads.length).toBe(32)
   const mount = (bodyColumns: number) => $.ui.mount({
-    ...BAND, surface: 'terminal', viewport: { columns: 260, rows: 40 }, props: { ...BAND.props, isCollapsed: false, bodyColumns },
+    ...BAND, viewport: { columns: 260, rows: 40 }, props: { ...BAND.props, bodyColumns },
   })
   const wide = await mount(250)
   expect((await wide.findAll({ type: 'Raster' })).length).toBe(32)

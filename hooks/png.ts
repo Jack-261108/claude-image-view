@@ -170,8 +170,8 @@ export function decodeThumb(png: Uint8Array): Thumb | null {
   let height = 0
   let depth = 0
   let colorType = 0
-  let palette = new Uint8Array(0)
-  let paletteAlpha = new Uint8Array(0)
+  let palette: Uint8Array = new Uint8Array(0)
+  let paletteAlpha: Uint8Array = new Uint8Array(0)
   const data: Uint8Array[] = []
   for (let at = 8; at + 8 <= png.length; ) {
     const length = view.getUint32(at)
@@ -270,10 +270,12 @@ export function decodeThumb(png: Uint8Array): Thumb | null {
         g = (g * a + BACKDROP * (255 - a)) / 255
         b = (b * a + BACKDROP * (255 - a)) / 255
       }
+      // 行列已分别限制在缩略图范围内，每个单元都分配了三个颜色通道。
       const cell = row * tw + columnOf[x]!
-      sums[cell * 3] += r
-      sums[cell * 3 + 1] += g
-      sums[cell * 3 + 2] += b
+      const offset = cell * 3
+      sums[offset]! += r
+      sums[offset + 1]! += g
+      sums[offset + 2]! += b
       counts[cell]!++
     }
     ;[prior, line] = [line, prior]
