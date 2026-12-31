@@ -41,8 +41,6 @@ claude plugin install image-view --marketplace "$PWD"
 
 </details>
 
-This repository is private, so installing from another machine needs a GitHub SSH key or credential with access to it.
-
 ## Relationship to upstream
 
 This repository is a maintained fork of [jarrodwatts/claude-image-view](https://github.com/jarrodwatts/claude-image-view) by Jarrod Watts. The original project and its MIT license remain the foundation of this work; the fork keeps the same plugin name (`image-view`) and marketplace name (`claude-image-view`).
